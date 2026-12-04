@@ -3564,6 +3564,24 @@ void ReaderTransmitBitsPar(const uint8_t *frame, uint16_t bits, uint8_t *par, ui
     LogTrace(frame, nbytes(bits), (LastTimeProxToAirStart << 4) + DELAY_ARM2AIR_AS_READER, ((LastTimeProxToAirStart + LastProxToAirDuration) << 4) + DELAY_ARM2AIR_AS_READER, par, true);
 }
 
+// raw reader modulation, see ISO14A_RAW_SEQUENCE
+static void ReaderTransmitSequence(const uint8_t *seq, uint16_t len) {
+    tosend_reset();
+    tosend_t *ts = get_tosend();
+    for (uint16_t i = 0; i < len && i < TOSEND_BUFFER_SIZE - 2; i++) {
+        ts->buf[++ts->max] = seq[i];
+    }
+    // end unmodulated
+    ts->buf[++ts->max] = SEC_Y;
+    ts->max++;
+    LastProxToAirDuration = 8 * ts->max;
+
+    TransmitFor14443a(ts->buf, ts->max, NULL);
+    if (g_trigger) LED_A_ON();
+
+    LogTrace(seq, len, (LastTimeProxToAirStart << 4) + DELAY_ARM2AIR_AS_READER, ((LastTimeProxToAirStart + LastProxToAirDuration) << 4) + DELAY_ARM2AIR_AS_READER, NULL, true);
+}
+
 void ReaderTransmitPar(const uint8_t *frame, uint16_t len, uint8_t *par, uint32_t *timing) {
     ReaderTransmitBitsPar(frame, len * 8, par, timing);
 }
@@ -4759,6 +4777,14 @@ int iso14_apdu(uint8_t *cmd, uint16_t cmd_len, bool send_chaining, void *data, u
     return len;
 }
 
+// a select reply held back by ISO14A_FAST_AFTER_SELECT goes first, the client waits for it first
+static void reply_held_select(uint8_t *selbuf, bool *pending) {
+    if (*pending) {
+        reply_ng(CMD_HF_ISO14443A_READER, PM3_SUCCESS, selbuf, ISO14A_RESP_LEN(sizeof(iso14a_card_select_t)));
+        *pending = false;
+    }
+}
+
 static void reply_iso14a_raw(iso14a_raw_resp_t *response, uint8_t *respbuf, uint16_t len) {
     response->len = len;
     response->sel = 0;
@@ -4810,6 +4836,13 @@ void ReaderIso14443a(PacketCommandNG *c) {
     iso14a_raw_resp_t *response = (iso14a_raw_resp_t *)respbuf;
     uint8_t *buf = response->data;
 
+    // select reply held back by ISO14A_FAST_AFTER_SELECT
+    uint8_t selbuf[ISO14A_RESP_LEN(sizeof(iso14a_card_select_t))] = {0x00};
+    iso14a_raw_resp_t *sel_response = (iso14a_raw_resp_t *)selbuf;
+    bool fast = ((param & (ISO14A_FAST_AFTER_SELECT | ISO14A_CONNECT | ISO14A_RAW)) == (ISO14A_FAST_AFTER_SELECT | ISO14A_CONNECT | ISO14A_RAW))
+                && ((param & ISO14A_NO_SELECT) != ISO14A_NO_SELECT);
+    bool sel_pending = false;
+
     if ((param & ISO14A_CONNECT) == ISO14A_CONNECT) {
         iso14_pcb_blocknum = 0;
     }
@@ -4830,7 +4863,7 @@ void ReaderIso14443a(PacketCommandNG *c) {
         // notify client selecting status.
         // if failed selecting, turn off antenna and quit.
         if ((param & ISO14A_NO_SELECT) != ISO14A_NO_SELECT) {
-            iso14a_card_select_t *card = (iso14a_card_select_t *)buf;
+            iso14a_card_select_t *card = (iso14a_card_select_t *)(fast ? sel_response->data : buf);
 
             arg0 = iso14443a_select_cardEx(
                        NULL,
@@ -4843,18 +4876,26 @@ void ReaderIso14443a(PacketCommandNG *c) {
                        false
                    );
             // TODO: Improve by adding a cmd parser pointer and moving it by struct length to allow combining data with polling params
-            FpgaDisableTracing();
-
             if ((param & ISO14A_CRYPTO1MODE) == ISO14A_CRYPTO1MODE) {
                 crypto1_auth_state = AUTH_FIRST;
                 crypto1_deinit(&crypto1_state);
             }
 
-            response->len = sizeof(iso14a_card_select_t);
-            response->sel = arg0;
-            reply_ng(CMD_HF_ISO14443A_READER, PM3_SUCCESS, respbuf, ISO14A_RESP_LEN(sizeof(iso14a_card_select_t)));
-            if (arg0 == 0) {
-                goto OUT;
+            if (fast && arg0 != 0) {
+                // the raw frame goes out first, the select is replied after it
+                sel_response->len = sizeof(iso14a_card_select_t);
+                sel_response->sel = arg0;
+                sel_pending = true;
+            } else {
+                FpgaDisableTracing();
+
+                iso14a_raw_resp_t *r = fast ? sel_response : response;
+                r->len = sizeof(iso14a_card_select_t);
+                r->sel = arg0;
+                reply_ng(CMD_HF_ISO14443A_READER, PM3_SUCCESS, fast ? selbuf : respbuf, ISO14A_RESP_LEN(sizeof(iso14a_card_select_t)));
+                if (arg0 == 0) {
+                    goto OUT;
+                }
             }
         }
     }
@@ -4911,6 +4952,7 @@ void ReaderIso14443a(PacketCommandNG *c) {
                 response->len = 1;
                 response->sel = 0;
                 response->data[0] = res;
+                reply_held_select(selbuf, &sel_pending);
                 reply_ng(CMD_HF_ISO14443A_READER, PM3_SUCCESS, respbuf, ISO14A_RESP_LEN(1));
                 goto CMD_DONE;
             }
@@ -4949,7 +4991,9 @@ void ReaderIso14443a(PacketCommandNG *c) {
             lenbits = len * 8;
         }
 
-        if (param & ISO14A_NO_PARITY) {
+        if ((param & ISO14A_RAW_SEQUENCE) == ISO14A_RAW_SEQUENCE) {
+            ReaderTransmitSequence(cmd, len);
+        } else if (param & ISO14A_NO_PARITY) {
             ReaderTransmitBitsPar(cmd, lenbits ? lenbits : len * 8, NULL, NULL);
         } else if (lenbits > 0) {
 
@@ -5008,16 +5052,19 @@ void ReaderIso14443a(PacketCommandNG *c) {
                 // tearoff occurred
                 if (tearoff_hook() == PM3_ETEAROFF) {
                     FpgaDisableTracing();
+                    reply_held_select(selbuf, &sel_pending);
                     reply_iso14a_raw(response, respbuf, 0);
                 } else {
                     arg0 = ReaderReceive(buf, ISO14A_RESP_MAXLEN, parity_array);
                     FpgaDisableTracing();
+                    reply_held_select(selbuf, &sel_pending);
                     reply_iso14a_raw(response, respbuf, arg0);
                 }
 
             } else {
                 arg0 = ReaderReceive(buf, ISO14A_RESP_MAXLEN, parity_array);
                 FpgaDisableTracing();
+                reply_held_select(selbuf, &sel_pending);
                 reply_iso14a_raw(response, respbuf, arg0);
             }
 
@@ -5026,6 +5073,7 @@ void ReaderIso14443a(PacketCommandNG *c) {
             // tearoff occurred
             if (tearoff_hook() == PM3_ETEAROFF) {
                 FpgaDisableTracing();
+                reply_held_select(selbuf, &sel_pending);
                 reply_iso14a_raw(response, respbuf, 0);
             } else {
                 arg0 = ReaderReceiveEx(buf, ISO14A_RESP_MAXLEN, parity_array, (param & ISO14A_NO_PARITY) != 0);
@@ -5038,11 +5086,14 @@ void ReaderIso14443a(PacketCommandNG *c) {
                     increase_session_counter();
                 }
                 FpgaDisableTracing();
+                reply_held_select(selbuf, &sel_pending);
                 reply_iso14a_raw(response, respbuf, arg0);
             }
         }
     }
 CMD_DONE:
+    reply_held_select(selbuf, &sel_pending);
+
     if ((param & ISO14A_REQUEST_TRIGGER) == ISO14A_REQUEST_TRIGGER) {
         iso14a_set_trigger(false);
     }

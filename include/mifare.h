@@ -104,7 +104,10 @@ typedef enum ISO14A_COMMAND {
     ISO14A_NO_RATS = (1 << 9),
     ISO14A_SEND_CHAINING = (1 << 10),
     // 11, 12 were used for ECP & MAGSAFE, but they were generalized into CUSTOM_POLLING
-    // In case there is a need to add a new flag, feel free to use those indices
+    // data is modulation, one byte per bit period, MSB first, 1 = 16/fc pause. C0 00 = one lone pause
+    ISO14A_RAW_SEQUENCE = (1 << 11),
+    // send the raw frame right after the select, reply the select after it
+    ISO14A_FAST_AFTER_SELECT = (1 << 12),
     ISO14A_USE_CUSTOM_POLLING = (1 << 13),
     ISO14A_CRYPTO1MODE = (1 << 14),
     ISO14A_SET_WAIT_US = (1 << 15),

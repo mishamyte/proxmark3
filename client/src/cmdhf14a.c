@@ -1880,7 +1880,9 @@ static int CmdHF14ACmdRaw(const char *Cmd) {
                   "hf 14a raw --crypto1 -skc 6000FFFFFFFFFFFF\n"
                   "hf 14a raw --crypto1 -kc 3000\n"
                   "hf 14a raw --crypto1 -kc 6007FFFFFFFFFFFF\n"
-                  "hf 14a raw --crypto1 -c 3007"
+                  "hf 14a raw --crypto1 -c 3007\n"
+                  "hf 14a raw -k --seq c000              -> send one lone pause, no frame\n"
+                  "hf 14a raw -s3k --fast -b 7 50        -> send 7 bit byte 0x50 right after the SAK"
                  );
 
     void *argtable[] = {
@@ -1898,6 +1900,8 @@ static int CmdHF14ACmdRaw(const char *Cmd) {
         arg_lit0(NULL, "topaz",           "Use Topaz protocol to send command"),
         arg_lit0(NULL, "crypto1",         "Use crypto1 session"),
         arg_lit0(NULL, "schann", "use secure channel. Must have key"),
+        arg_lit0(NULL, "seq",             "Data is modulation, one byte per bit period, MSB first, 1 = 16/fc pause"),
+        arg_lit0(NULL, "fast",            "With -s, send the data right after the SAK, then show the select"),
         arg_strx1(NULL, NULL,     "<hex>", "Raw bytes to send"),
         arg_param_end
     };
@@ -1916,11 +1920,23 @@ static int CmdHF14ACmdRaw(const char *Cmd) {
     bool topazmode = arg_get_lit(ctx, 11);
     bool crypto1mode = arg_get_lit(ctx, 12);
     bool use_schann = arg_get_lit(ctx, 13);
+    bool sequence = arg_get_lit(ctx, 14);
+    bool fast = arg_get_lit(ctx, 15);
 
     int datalen = 0;
     uint8_t data[PM3_CMD_DATA_SIZE - sizeof(iso14a_raw_cmd_t)] = {0};
-    CLIGetHexWithReturn(ctx, 14, data, &datalen);
+    CLIGetHexWithReturn(ctx, 16, data, &datalen);
     CLIParserFree(ctx);
+
+    if (sequence && (crc || numbits || topazmode || crypto1mode || use_schann)) {
+        PrintAndLogEx(FAILED, "--seq cannot be used with -c, -b, --topaz, --crypto1 or --schann");
+        return PM3_EINVARG;
+    }
+
+    if (fast && (active_select == false || topazmode || crypto1mode)) {
+        PrintAndLogEx(FAILED, "--fast needs -s and cannot be used with --topaz or --crypto1");
+        return PM3_EINVARG;
+    }
 
     bool bTimeout = (timeout) ? true : false;
 
@@ -1998,6 +2014,14 @@ static int CmdHF14ACmdRaw(const char *Cmd) {
 
     if (no_rats) {
         flags |= ISO14A_NO_RATS;
+    }
+
+    if (sequence) {
+        flags |= ISO14A_RAW_SEQUENCE;
+    }
+
+    if (fast) {
+        flags |= ISO14A_FAST_AFTER_SELECT;
     }
 
     if (datalen > (int)sizeof(data)) {
